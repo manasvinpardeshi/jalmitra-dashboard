@@ -395,6 +395,7 @@ export default function App() {
   };
 
   const handleForceCutoff = () => {
+    if (poolState === 'MUNICIPAL_ACTIVE') return;
     callBackend('/demo/force-cutoff');
     clearScheduled();
     takeLocalControl();
@@ -421,6 +422,7 @@ export default function App() {
 
   // Button 3: Wokwi-driven (falls back to scripted). Button 3b: scripted fraud, Wokwi ignored.
   const handleSimulateUnload = (simulateShortDelivery = false) => {
+    if (poolState === 'MUNICIPAL_ACTIVE') return;
     callBackend('/demo/simulate-unload');
     clearScheduled();
     takeLocalControl();
@@ -476,6 +478,7 @@ export default function App() {
   const totalDelivered = buildings.reduce((sum, b) => sum + b.deliveredLiters, 0);
   const totalFlow = Math.round(buildings.reduce((sum, b) => sum + b.flowLpm, 0) * 10) / 10;
   const poolSavingsInr = totalOrdered > 0 ? Math.round((totalOrdered / 1000) * SAVINGS_PER_KL) : 0;
+  const noCut = poolState === 'MUNICIPAL_ACTIVE';
 
   const getStatusBadge = (status: PipelineStatus) => {
     switch (status) {
@@ -488,11 +491,12 @@ export default function App() {
     }
   };
 
-  const btn = (active: boolean, color: string): React.CSSProperties => ({
-    padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600,
+  const btn = (active: boolean, color: string, disabled = false): React.CSSProperties => ({
+    padding: '9px 13px', borderRadius: '8px', border: 'none',
+    cursor: disabled ? 'not-allowed' : 'pointer', fontWeight: 600,
     fontSize: '0.82rem', background: active ? color : '#1e293b', color: '#fff',
+    opacity: disabled ? 0.35 : 1,
   });
-
   return (
     <div style={{ minHeight: '100vh', background: '#0b1120', color: '#f8fafc', fontFamily: 'system-ui, sans-serif', padding: '18px' }}>
       {/* Top Command & Demo Control Bar */}
@@ -518,31 +522,39 @@ export default function App() {
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
           <button type="button" onClick={handleTriggerCron} style={btn(poolState === 'POLLING', '#ef4444')}>
             1. Simulate Municipal Cut
           </button>
-          <button type="button" onClick={handleForceCutoff} style={btn(poolState === 'EN_ROUTE', '#2563eb')}>
+          <button
+            type="button"
+            onClick={handleForceCutoff}
+            disabled={noCut}
+            style={btn(poolState === 'EN_ROUTE', '#2563eb', noCut)}
+          >
             2. Fast-Forward Poll Cutoff
           </button>
           <button
             type="button"
             onClick={() => handleSimulateUnload(false)}
-            style={btn((poolState === 'UNLOADING' && !fraudMode) || poolState === 'VERIFIED', '#10b981')}
+            disabled={noCut}
+            style={btn((poolState === 'UNLOADING' && !fraudMode) || poolState === 'VERIFIED', '#10b981', noCut)}
           >
             3. Simulate Tanker Unload
           </button>
           <button
             type="button"
             onClick={() => handleSimulateUnload(true)}
-            style={btn(poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode), '#dc2626')}
+            disabled={noCut}
+            style={btn(poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode), '#dc2626', noCut)}
           >
             3b. Short-Delivery Fraud
           </button>
-                    <button
+          <button
             type="button"
             onClick={() => { vendorCut.current = true; }}
-            style={btn(poolState === 'DISPUTED', '#dc2626')}
+            disabled={noCut}
+            style={btn(poolState === 'DISPUTED', '#dc2626', noCut)}
           >
             ⚠ Vendor Disconnects Early
           </button>
