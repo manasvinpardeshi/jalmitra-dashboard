@@ -34,6 +34,8 @@ interface WhatsAppLog {
   direction: 'OUTBOUND' | 'INBOUND';
 }
 
+const TELEGRAM_BOT_TOKEN = '8796210486:AAFl76LwlAuwdQHc8dGZ1-Ufid0XTw8iPgo';
+const TELEGRAM_CHAT_ID = '-1005768127986';
 const ORDERS: Record<BuildingId, number> = { OAKWOOD: 10000, GREENVIEW: 8000, SUNSHINE: 0, METRO: 7000 };
 const FULL_SUMP = 92;
 const LOCAL_FLOW_LPM = 112;
@@ -49,7 +51,21 @@ const TANKER = 'MH-12-AB-1234';
 
 const nowTime = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+const sendToTelegram = (sender: string, message: string) => {
+  fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: TELEGRAM_CHAT_ID,
+      text: `🤖 *${sender}*\n${message}`,
+      parse_mode: 'Markdown',
+    }),
+  }).catch((err) => console.error('Telegram error:', err));
+};
+
 // Crisis picture: 3 low sumps with supply cut, Sunshine fine at 75%
+
+
 const makeBase = (): Building[] => [
   { id: 'OAKWOOD', name: 'Oakwood Apts', sumpPercent: 18, startSump: 18, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: true },
   { id: 'GREENVIEW', name: 'Greenview Towers', sumpPercent: 22, startSump: 22, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
@@ -139,6 +155,10 @@ export default function App() {
     idCounter.current += 1;
     const entry: WhatsAppLog = { id: `w-${Date.now()}-${idCounter.current}`, time: nowTime(), sender, message, direction };
     setWaLogs((logs) => [entry, ...logs]);
+
+    if (direction === 'OUTBOUND') {
+      sendToTelegram(sender, message);
+    }
   }, []);
 
   const schedule = (fn: () => void, ms: number) => {
