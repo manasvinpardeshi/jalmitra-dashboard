@@ -34,7 +34,7 @@ interface WhatsAppLog {
   direction: 'OUTBOUND' | 'INBOUND';
 }
 
-const BUILDING_IDS: BuildingId[] = ['OAKWOOD', 'GREENVIEW', 'SUNSHINE', 'METRO'];
+//const BUILDING_IDS: BuildingId[] = ['OAKWOOD', 'GREENVIEW', 'SUNSHINE', 'METRO'];
 const ORDERS: Record<BuildingId, number> = { OAKWOOD: 10000, GREENVIEW: 8000, SUNSHINE: 0, METRO: 7000 };
 const FULL_SUMP = 92;
 const LOCAL_FLOW_LPM = 112;
