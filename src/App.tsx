@@ -484,7 +484,7 @@ export default function App() {
                   padding: '3px 9px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700,
                 }}
               >
-                {telemetrySource === 'LIVE_SENSOR' ? '🟢 TELEMETRY: LIVE ESP32 / AWS' : '🟡 TELEMETRY: LOCAL DEMO FALLBACK'}
+                {telemetrySource === 'LIVE_SENSOR' ? '🟢 TELEMETRY: LIVE ESP32 / AWS' : '🟡 TELEMETRY:  DEMO FALLBACK'}
               </span>
             </>
           )}
