@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 
 type PoolState =
   | 'IDLE'
@@ -10,12 +10,16 @@ type PoolState =
   | 'VERIFIED'
   | 'DISPUTED';
 
+type PipelineStatus = 'FLOWING' | 'CUT' | 'TANKER_EN_ROUTE' | 'UNLOADING' | 'VERIFIED' | 'DISPUTED';
+type BuildingId = 'OAKWOOD' | 'GREENVIEW' | 'SUNSHINE' | 'METRO';
+
 interface Building {
-  id: 'OAKWOOD' | 'GREENVIEW' | 'SUNSHINE' | 'METRO';
+  id: BuildingId;
   name: string;
   sumpPercent: number;
+  startSump: number;
   flowLpm: number;
-  pipelineStatus: 'FLOWING' | 'CUT' | 'TANKER_EN_ROUTE' | 'UNLOADING';
+  pipelineStatus: PipelineStatus;
   optInStatus: 'PENDING' | 'OPTED_IN' | 'DECLINED';
   orderedLiters: number;
   deliveredLiters: number;
@@ -30,6 +34,62 @@ interface WhatsAppLog {
   direction: 'OUTBOUND' | 'INBOUND';
 }
 
+const BUILDING_IDS: BuildingId[] = ['OAKWOOD', 'GREENVIEW', 'SUNSHINE', 'METRO'];
+const ORDERS: Record<BuildingId, number> = { OAKWOOD: 10000, GREENVIEW: 8000, SUNSHINE: 0, METRO: 7000 };
+const FULL_SUMP = 92;
+const LOCAL_FLOW_LPM = 112;
+// Demo pacing: litres added per second = flow (L/min) x DEMO_SPEEDUP.
+// At 74.8 L/min and 10 => ~748 L/s: Oakwood ~13s, Greenview ~11s, Metro ~9s.
+// Raise it to go faster, lower it to go slower.
+const DEMO_SPEEDUP = 10;
+const SAVINGS_PER_KL = 95;
+const SHORT_LITERS = 1500;
+const TANKER = 'MH-12-AB-1234';
+
+const nowTime = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+const makeBase = (): Building[] => [
+  { id: 'OAKWOOD', name: 'Oakwood Apts', sumpPercent: 18, startSump: 18, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: true },
+  { id: 'GREENVIEW', name: 'Greenview Towers', sumpPercent: 22, startSump: 22, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
+  { id: 'SUNSHINE', name: 'Sunshine Residency', sumpPercent: 75, startSump: 75, flowLpm: 0, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
+  { id: 'METRO', name: 'Metro Heights', sumpPercent: 30, startSump: 30, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
+];
+
+const sumpFor = (b: Building, delivered: number) =>
+  b.orderedLiters > 0
+    ? Math.round(b.startSump + Math.min(1, delivered / b.orderedLiters) * (FULL_SUMP - b.startSump))
+    : b.sumpPercent;
+
+const targetFor = (b: Building, fraud: boolean) =>
+  fraud && b.id === 'METRO' ? Math.max(0, b.orderedLiters - SHORT_LITERS) : b.orderedLiters;
+
+// Sequential fill: one tanker total is poured into the opted-in societies in order
+// (Oakwood -> Greenview -> Metro). Only the society currently filling shows flow.
+const applyTanker = (list: Building[], total: number, fraud: boolean, flowNow: number): Building[] => {
+  let remaining = total;
+  let currentTaken = false;
+  return list.map((b) => {
+    if (b.optInStatus !== 'OPTED_IN' || b.orderedLiters <= 0) return { ...b, flowLpm: 0 };
+    const target = targetFor(b, fraud);
+    const delivered = Math.min(target, Math.max(0, remaining));
+    remaining -= delivered;
+    const done = delivered >= target;
+
+    let status: PipelineStatus;
+    let flow = 0;
+    if (done) {
+      status = fraud && b.id === 'METRO' ? 'DISPUTED' : 'VERIFIED';
+    } else if (!currentTaken) {
+      currentTaken = true;
+      status = 'UNLOADING';
+      flow = flowNow;
+    } else {
+      status = 'TANKER_EN_ROUTE'; // waiting in the queue
+    }
+    return { ...b, deliveredLiters: delivered, sumpPercent: sumpFor(b, delivered), flowLpm: flow, pipelineStatus: status };
+  });
+};
+
 export default function App() {
   const [poolState, setPoolState] = useState<PoolState>('IDLE');
   const [pollSecondsLeft, setPollSecondsLeft] = useState<number>(0);
@@ -42,125 +102,112 @@ export default function App() {
   const [fraudMode, setFraudMode] = useState<boolean>(false);
   const [telemetrySource, setTelemetrySource] = useState<'LIVE_SENSOR' | 'LOCAL_FALLBACK'>('LOCAL_FALLBACK');
 
-  const [buildings, setBuildings] = useState<Building[]>([
-    { id: 'OAKWOOD', name: 'Oakwood Residency', sumpPercent: 64, flowLpm: 88, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: true },
-    { id: 'GREENVIEW', name: 'Greenview Heights', sumpPercent: 58, flowLpm: 82, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-    { id: 'SUNSHINE', name: 'Sunshine Towers', sumpPercent: 71, flowLpm: 91, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-    { id: 'METRO', name: 'Metro Enclave', sumpPercent: 61, flowLpm: 84, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-  ]);
-
-  const [waLogs, setWaLogs] = useState<WhatsAppLog[]>([
+  const [buildings, setBuildings] = useState<Building[]>(makeBase);
+  const [waLogs, setWaLogs] = useState<WhatsAppLog[]>(() => [
     {
       id: 'w-init',
-      time: '06:00 AM',
+      time: nowTime(),
       sender: 'JalMitra Bot',
-      message: 'Cluster B4 telemetry active. Municipal line pressure nominal across all 4 societies.',
+      message: 'Cluster #B4 telemetry active. Monitoring municipal inlet pressure & sump levels across 4 societies.',
       direction: 'OUTBOUND',
     },
   ]);
 
-  // Helper to call Person A's Lambda Function URL cleanly (no Content-Type header to avoid CORS block)
-  const callBackend = async (path: string) => {
+  const idCounter = useRef(0);
+  const timeouts = useRef<number[]>([]);
+  const liveActive = useRef(false);
+  const liveDone = useRef(false);
+  const liveFlowRef = useRef(0);
+  const tankerTotal = useRef(0); // total litres poured by the tanker so far
+  const localLock = useRef(false);
+
+  const addLog = useCallback((sender: string, message: string, direction: 'OUTBOUND' | 'INBOUND') => {
+    idCounter.current += 1;
+    const entry: WhatsAppLog = { id: `w-${Date.now()}-${idCounter.current}`, time: nowTime(), sender, message, direction };
+    setWaLogs((logs) => [entry, ...logs]);
+  }, []);
+
+  const schedule = (fn: () => void, ms: number) => {
+    timeouts.current.push(window.setTimeout(fn, ms));
+  };
+  const clearScheduled = () => {
+    timeouts.current.forEach((t) => window.clearTimeout(t));
+    timeouts.current = [];
+  };
+  useEffect(() => clearScheduled, []);
+
+  const callBackend = (path: string) => {
     if (apiMode !== 'LIVE' || !liveEndpoint.trim()) return;
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
     setSyncStatus(`Sending ${path}...`);
-    try {
-      const res = await fetch(`${cleanBase}${path}`, {
-        method: 'POST',
-      });
-      if (!res.ok) {
-        setSyncStatus(`HTTP ${res.status} on ${path}`);
-      } else {
-        setSyncStatus(`Connected • 200 OK (${path})`);
-      }
-    } catch {
-      setSyncStatus(`CORS/Network blocked on ${path}`);
-    }
+    fetch(`${cleanBase}${path}`, { method: 'POST' })
+      .then((res) => setSyncStatus(res.ok ? `Connected • 200 OK (${path})` : `HTTP ${res.status} on ${path}`))
+      .catch(() => setSyncStatus(`CORS/Network blocked on ${path}`));
   };
 
-  // 1. Poll Person A's Lambda GET /state every 3s and map her exact DynamoDB schema
+  const takeLocalControl = () => {
+    liveActive.current = false;
+    liveDone.current = false;
+    liveFlowRef.current = 0;
+    tankerTotal.current = 0;
+    setTelemetrySource('LOCAL_FALLBACK');
+  };
+
+  // 1. Poll GET /state every 3s. Only reads flow + votes; it no longer drives delivered litres.
   useEffect(() => {
     if (apiMode !== 'LIVE' || !liveEndpoint.trim()) return;
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
 
     const pollInterval = setInterval(async () => {
-      try {
-        const res = await fetch(`${cleanBase}/state`);
+  if (localLock.current) {
+    setSyncStatus('Local demo running • Wokwi ignored (press Reset to hand back)');
+    return;
+  }
+  try {
+    const res = await fetch(`${cleanBase}/state`);
         if (!res.ok) {
           setSyncStatus(`Poll HTTP ${res.status} (/state)`);
           return;
         }
-
         const data = await res.json();
         const liveFlow = parseFloat(data.live_flow_lpm ?? '0') || 0;
-        const activeId = (data.active_sensor_building || '').toUpperCase();
-        const hasLivePing = Boolean(data.last_sensor_ping) || liveFlow > 0;
+        const activeId = String(data.active_sensor_building || '').toUpperCase();
+        liveFlowRef.current = liveFlow;
 
-        if (!hasLivePing && !data.buildings) return;
+        if (liveFlow <= 0 && !liveActive.current) {
+          setSyncStatus((s) => (s.startsWith('Sending') ? s : 'Connected • 200 OK (/state, waiting for ESP32 flow)'));
+          return;
+        }
+
+        if (!liveActive.current) {
+          // first moment the sensor starts streaming: start a fresh sequential fill
+          liveActive.current = true;
+          liveDone.current = false;
+          tankerTotal.current = 0;
+        }
 
         setTelemetrySource('LIVE_SENSOR');
         setSyncStatus(`Live ESP32 Sync • ${liveFlow} L/min (${activeId || 'CLUSTER#B4'})`);
+        if (liveDone.current) return; // finished: ignore further pings until reset
 
-        if (data.status) {
-          setPoolState(data.status as PoolState);
-        }
-        if (data.vendor) {
-          setTankerPlate(data.vendor);
-        }
+        setPoolState('UNLOADING');
+        setPollSecondsLeft(0);
+        if (data.vendor) setTankerPlate(String(data.vendor));
 
-        if (data.buildings && typeof data.buildings === 'object' && !Array.isArray(data.buildings)) {
-          setBuildings((prev) => {
-            const orderIds: Array<Building['id']> = ['OAKWOOD', 'GREENVIEW', 'SUNSHINE', 'METRO'];
-            return orderIds.map((id) => {
-              const b = data.buildings[id] || {};
-              const prevBuilding = prev.find((p) => p.id === id);
-              const isActiveSensor = id === activeId && liveFlow > 0;
-              const ordered = parseFloat(b.ordered_l ?? '0') || 0;
-              const rawMeasured =
-                isActiveSensor && data.live_audit?.measured_l
-                  ? parseFloat(data.live_audit.measured_l) || 0
-                  : parseFloat(b.measured_l ?? '0') || 0;
-              const baseSump = Math.round(parseFloat(b.sump_pct ?? '20') || 20);
-              const vote = (b.vote || '').toUpperCase();
-
-              // Keep highest sump & delivered progress so momentary 0 L/min pulse gaps never reset backwards
-              const prevSump = prevBuilding ? prevBuilding.sumpPercent : baseSump;
-              const prevDelivered = prevBuilding ? prevBuilding.deliveredLiters : rawMeasured;
-
-              let nextSump = Math.max(baseSump, prevSump);
-              let nextDelivered = Math.max(rawMeasured, prevDelivered);
-
-              if (isActiveSensor) {
-                nextSump = Math.min(92, nextSump + 4);
-                nextDelivered =
-                  ordered > 0
-                    ? Math.min(ordered, Math.round(nextDelivered + liveFlow * 10))
-                    : rawMeasured;
-              } else if (ordered > 0 && rawMeasured >= ordered) {
-                nextSump = 92;
-              }
-
-              let pipelineStatus: Building['pipelineStatus'] = 'FLOWING';
-              if (isActiveSensor) {
-                pipelineStatus = 'UNLOADING';
-              } else if (data.municipal_water === 'MISSED') {
-                pipelineStatus = data.status === 'EN_ROUTE' ? 'TANKER_EN_ROUTE' : 'CUT';
-              }
-
-              return {
-                id,
-                name: b.name || id,
-                sumpPercent: nextSump,
-                flowLpm: isActiveSensor ? liveFlow : 0,
-                pipelineStatus,
-                optInStatus: vote === 'YES' ? 'OPTED_IN' : vote === 'NO' ? 'DECLINED' : 'PENDING',
-                orderedLiters: ordered,
-                deliveredLiters: nextDelivered,
-                isClusterLead: (data.cluster_lead || '').toUpperCase() === id,
-              };
-            });
-          });
-        }
+        // Only take votes / ordered litres / lead from the backend; fall back to the demo orders
+        setBuildings((prev) =>
+          prev.map((p) => {
+            const b = (data.buildings && data.buildings[p.id]) || {};
+            const vote = String(b.vote || '').toUpperCase();
+            const declined = vote === 'NO' || p.id === 'SUNSHINE';
+            return {
+              ...p,
+              orderedLiters: declined ? 0 : ORDERS[p.id],
+              optInStatus: declined ? 'DECLINED' : 'OPTED_IN',
+              isClusterLead: data.cluster_lead ? String(data.cluster_lead).toUpperCase() === p.id : p.isClusterLead,
+            };
+          })
+        );
       } catch (err) {
         setSyncStatus(`Poll error: ${err instanceof Error ? err.message : 'Network/CORS'}`);
       }
@@ -169,212 +216,183 @@ export default function App() {
     return () => clearInterval(pollInterval);
   }, [apiMode, liveEndpoint]);
 
-  // 2. Local fallback countdown & tanker unloading progress animation
+  // 2a. Poll countdown
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (poolState === 'POLLING' && pollSecondsLeft > 0) {
-        setPollSecondsLeft((s) => Math.max(0, s - 1));
-      }
+    if (poolState !== 'POLLING') return;
+    const t = setInterval(() => setPollSecondsLeft((s) => Math.max(0, s - 1)), 1000);
+    return () => clearInterval(t);
+  }, [poolState]);
 
-      if (poolState === 'UNLOADING' && telemetrySource === 'LOCAL_FALLBACK') {
-        const allDone = buildings.every((b) => {
-          if (b.optInStatus !== 'OPTED_IN') return true;
-          const targetLiters =
-            fraudMode && b.id === 'METRO'
-              ? Math.max(0, b.orderedLiters - 1500)
-              : b.orderedLiters;
-          return b.deliveredLiters >= targetLiters;
-        });
-
-        if (allDone) {
-          const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-          setBuildings((prev) => prev.map((b) => ({ ...b, flowLpm: 0 })));
-
-          if (fraudMode) {
-            setPoolState('DISPUTED');
-            setWaLogs((logs) => [
-              {
-                id: String(Date.now()),
-                time: now,
-                sender: 'AuditLambda (FRAUD ALERT)',
-                message:
-                  '🚨 SHORT-DELIVERY DETECTED by ESP32 flow meter! Metro Enclave received 5,500 L vs 7,000 L ordered (-1,500 L deficit). Auto-withheld ₹143 from vendor payout.',
-                direction: 'OUTBOUND',
-              },
-              ...logs,
-            ]);
-          } else {
-            setPoolState('VERIFIED');
-            setWaLogs((logs) => [
-              {
-                id: String(Date.now()),
-                time: now,
-                sender: 'AuditLambda',
-                message:
-                  '✅ Unload verified via Wokwi ESP32 flow sensor! 25,000 L delivered (100% match). Itemized WhatsApp receipts dispatched.',
-                direction: 'OUTBOUND',
-              },
-              ...logs,
-            ]);
-          }
-          return;
-        }
-
-        setBuildings((prev) =>
-          prev.map((b) => {
-            const targetLiters =
-              fraudMode && b.id === 'METRO'
-                ? Math.max(0, b.orderedLiters - 1500)
-                : b.orderedLiters;
-
-            if (b.optInStatus === 'OPTED_IN' && b.deliveredLiters < targetLiters) {
-              const nextDelivered = Math.min(targetLiters, b.deliveredLiters + 1250);
-              const nextSump = Math.min(95, Math.round(b.sumpPercent + 4));
-              return {
-                ...b,
-                deliveredLiters: nextDelivered,
-                sumpPercent: nextSump,
-                flowLpm: nextDelivered < targetLiters ? 112 : 0,
-              };
-            }
-            return { ...b, flowLpm: 0 };
-          })
-        );
-      }
+  // 2b. Unload tick (every 1s, both live and local): pour the tanker flow in, society by society
+  useEffect(() => {
+    if (poolState !== 'UNLOADING') return;
+    const t = setInterval(() => {
+      const isLocal = telemetrySource === 'LOCAL_FALLBACK';
+      const flow = isLocal ? LOCAL_FLOW_LPM : liveFlowRef.current;
+      const fraud = isLocal && fraudMode;
+      if (flow > 0) tankerTotal.current += flow * DEMO_SPEEDUP;
+      setBuildings((prev) => applyTanker(prev, tankerTotal.current, fraud, flow));
     }, 1000);
+    return () => clearInterval(t);
+  }, [poolState, telemetrySource, fraudMode]);
 
-    return () => clearInterval(timer);
-  }, [poolState, pollSecondsLeft, fraudMode, buildings, telemetrySource]);
+  // 2c. Completion -> VERIFIED or DISPUTED
+  useEffect(() => {
+    if (poolState !== 'UNLOADING' || tankerTotal.current <= 0) return;
+    const fraud = telemetrySource === 'LOCAL_FALLBACK' && fraudMode;
+    const opted = buildings.filter((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
+    if (opted.length === 0) return;
+    if (!opted.every((b) => b.deliveredLiters >= targetFor(b, fraud))) return;
 
-  // Shared Contract Demo Trigger Actions
-  const handleTriggerCron = async () => {
-    await callBackend('/demo/trigger-cron');
+    if (telemetrySource === 'LIVE_SENSOR') liveDone.current = true;
 
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setTelemetrySource('LOCAL_FALLBACK');
+    const totalOrd = buildings.reduce((s, b) => s + b.orderedLiters, 0);
+    const totalDel = buildings.reduce((s, b) => s + b.deliveredLiters, 0);
+    const saved = Math.round((totalOrd / 1000) * SAVINGS_PER_KL);
+
+    if (fraud) {
+      const metro = buildings.find((b) => b.id === 'METRO');
+      const got = metro ? metro.deliveredLiters : 0;
+      const ordered = metro ? metro.orderedLiters : 0;
+      const deficit = ordered - got;
+      const withheld = Math.round((deficit / 1000) * SAVINGS_PER_KL);
+      setPoolState('DISPUTED');
+      addLog(
+        'AuditLambda (FRAUD ALERT)',
+        `🚨 SHORT-DELIVERY DETECTED by ESP32 flow meter! Metro Heights received ${got.toLocaleString()} L vs ${ordered.toLocaleString()} L ordered (-${deficit.toLocaleString()} L deficit). Auto-withheld ₹${withheld} from vendor payout.`,
+        'OUTBOUND'
+      );
+    } else {
+      setPoolState('VERIFIED');
+      addLog(
+        'AuditLambda',
+        `✅ Unload verified via ESP32 flow sensor! ${totalDel.toLocaleString()} L delivered (100% match). Cluster saved ₹${saved.toLocaleString()} vs solo surge tankers. Itemized receipts dispatched.`,
+        'OUTBOUND'
+      );
+    }
+  }, [buildings, poolState, telemetrySource, fraudMode, addLog]);
+
+  // ---------- Demo triggers ----------
+  const handleTriggerCron = () => {
+    callBackend('/demo/trigger-cron');
+    clearScheduled();
+    takeLocalControl();
+    localLock.current = false;
     setFraudMode(false);
     setPoolState('POLLING');
     setPollSecondsLeft(300);
     setTankerPlate('—');
-    setBuildings([
-      { id: 'OAKWOOD', name: 'Oakwood Residency', sumpPercent: 22, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'OPTED_IN', orderedLiters: 10000, deliveredLiters: 0, isClusterLead: true },
-      { id: 'GREENVIEW', name: 'Greenview Heights', sumpPercent: 19, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'OPTED_IN', orderedLiters: 8000, deliveredLiters: 0, isClusterLead: false },
-      { id: 'SUNSHINE', name: 'Sunshine Towers', sumpPercent: 68, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'DECLINED', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-      { id: 'METRO', name: 'Metro Enclave', sumpPercent: 25, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-    ]);
-    setWaLogs((prev) => [
-      { id: String(Date.now() + 2), time: now, sender: 'Greenview Sec.', message: 'YES 8000', direction: 'INBOUND' },
-      { id: String(Date.now() + 1), time: now, sender: 'Oakwood (Lead)', message: 'YES 10000', direction: 'INBOUND' },
-      {
-        id: String(Date.now()),
-        time: now,
-        sender: 'JalMitra Bot',
-        message: '🚨 06:30 AM Municipal cut detected in Cluster B4! Reply "YES <liters>" or "NO" to join bulk tanker pool.',
-        direction: 'OUTBOUND',
-      },
-      ...prev,
-    ]);
+    setBuildings(makeBase());
+
+    addLog(
+      'JalMitra Bot',
+      '🚨 Municipal supply cut detected in Cluster #B4! Reply "YES <liters>" or "NO" before cutoff to join bulk tanker pool.',
+      'OUTBOUND'
+    );
+
+    schedule(() => {
+      setBuildings((prev) => prev.map((b) => (b.id === 'OAKWOOD' ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: ORDERS.OAKWOOD } : b)));
+      addLog('Oakwood (Lead)', 'YES 10000', 'INBOUND');
+    }, 900);
+    schedule(() => {
+      setBuildings((prev) => prev.map((b) => (b.id === 'GREENVIEW' ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: ORDERS.GREENVIEW } : b)));
+      addLog('Greenview Towers', 'YES 8000', 'INBOUND');
+    }, 2200);
+    schedule(() => {
+      setBuildings((prev) => prev.map((b) => (b.id === 'SUNSHINE' ? { ...b, optInStatus: 'DECLINED' } : b)));
+      addLog('Sunshine Residency', 'NO (Sump at 75%)', 'INBOUND');
+    }, 3500);
   };
 
-  const handleForceCutoff = async () => {
-    await callBackend('/demo/force-cutoff');
-
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setTelemetrySource('LOCAL_FALLBACK');
+  const handleForceCutoff = () => {
+    callBackend('/demo/force-cutoff');
+    clearScheduled();
+    takeLocalControl();
+    localLock.current = false;
+    setFraudMode(false);
     setPollSecondsLeft(0);
     setPoolState('EN_ROUTE');
-    setTankerPlate('MH-12-AB-1234');
-    setBuildings((prev) =>
-      prev.map((b) =>
-        b.id === 'METRO'
-          ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: 7000, pipelineStatus: 'TANKER_EN_ROUTE' }
-          : b.optInStatus === 'OPTED_IN'
-          ? { ...b, pipelineStatus: 'TANKER_EN_ROUTE' }
-          : b
+    setTankerPlate(TANKER);
+    setBuildings(
+      makeBase().map((b) =>
+        b.id === 'SUNSHINE'
+          ? { ...b, optInStatus: 'DECLINED' as const, pipelineStatus: 'CUT' as const }
+          : { ...b, optInStatus: 'OPTED_IN' as const, orderedLiters: ORDERS[b.id], pipelineStatus: 'TANKER_EN_ROUTE' as const }
       )
     );
-    setWaLogs((prev) => [
-      {
-        id: String(Date.now() + 1),
-        time: now,
-        sender: 'Oakwood (Cluster Lead)',
-        message: 'BOOKED MH-12-AB-1234 (25,000 L Jumbo Tanker @ ₹2,400 bulk rate)',
-        direction: 'INBOUND',
-      },
-      {
-        id: String(Date.now()),
-        time: now,
-        sender: 'Metro Enclave',
-        message: 'YES 7000',
-        direction: 'INBOUND',
-      },
-      ...prev,
-    ]);
+    addLog('Metro Heights', 'YES 7000', 'INBOUND');
+    addLog(
+      'Oakwood (Cluster Lead)',
+      `BOOKED ${TANKER} • 25,000 L Jumbo Tanker @ ₹950/10kL bulk rate (ETA 14 mins)`,
+      'INBOUND'
+    );
   };
 
-  const handleSimulateUnload = async (simulateShortDelivery = false) => {
-    await callBackend('/demo/simulate-unload');
-
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setTelemetrySource('LOCAL_FALLBACK');
+  const handleSimulateUnload = (simulateShortDelivery = false) => {
+    callBackend('/demo/simulate-unload');
+    clearScheduled();
+    takeLocalControl();
+    localLock.current = true;
     setFraudMode(simulateShortDelivery);
-    setTankerPlate('MH-12-AB-1234');
+    setPollSecondsLeft(0);
+    setTankerPlate(TANKER);
     setPoolState('UNLOADING');
-    setBuildings((prev) =>
-      prev.map((b) => {
-        if (b.id === 'SUNSHINE') {
-          return { ...b, optInStatus: 'DECLINED', orderedLiters: 0, deliveredLiters: 0, flowLpm: 0 };
-        }
-        const fallbackOrder = b.id === 'OAKWOOD' ? 10000 : b.id === 'GREENVIEW' ? 8000 : 7000;
-        return {
-          ...b,
-          optInStatus: 'OPTED_IN',
-          orderedLiters: b.orderedLiters > 0 ? b.orderedLiters : fallbackOrder,
-          deliveredLiters: 0,
-          pipelineStatus: 'UNLOADING',
-          flowLpm: 112,
-        };
-      })
+    setBuildings(
+      makeBase().map((b) =>
+        b.id === 'SUNSHINE'
+          ? { ...b, optInStatus: 'DECLINED' as const, pipelineStatus: 'CUT' as const }
+          : { ...b, optInStatus: 'OPTED_IN' as const, orderedLiters: ORDERS[b.id], pipelineStatus: 'TANKER_EN_ROUTE' as const }
+      )
     );
-    setWaLogs((prev) => [
-      {
-        id: String(Date.now()),
-        time: now,
-        sender: 'IoT Sensor (ESP32)',
-        message: simulateShortDelivery
-          ? '📡 Tanker MH-12-AB-1234 connected. Monitoring ESP32 flow pulses (testing short-delivery audit)...'
-          : '📡 Tanker MH-12-AB-1234 manifold connected. Flow rate: 112 L/min into Cluster B4 sumps...',
-        direction: 'OUTBOUND',
-      },
-      ...prev,
-    ]);
+    addLog(
+      'IoT Sensor (ESP32)',
+      `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into Cluster #B4 sumps...`,
+      'OUTBOUND'
+    );
   };
 
   const resetToIdle = () => {
-    setTelemetrySource('LOCAL_FALLBACK');
+    clearScheduled();
+    takeLocalControl();
+    localLock.current = false;
     setFraudMode(false);
     setPoolState('IDLE');
     setPollSecondsLeft(0);
     setTankerPlate('—');
     setSyncStatus('Ready');
-    setBuildings([
-      { id: 'OAKWOOD', name: 'Oakwood Residency', sumpPercent: 64, flowLpm: 88, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: true },
-      { id: 'GREENVIEW', name: 'Greenview Heights', sumpPercent: 58, flowLpm: 82, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-      { id: 'SUNSHINE', name: 'Sunshine Towers', sumpPercent: 71, flowLpm: 91, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
-      { id: 'METRO', name: 'Metro Enclave', sumpPercent: 61, flowLpm: 84, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
+    setBuildings(makeBase());
+    setWaLogs([
+      {
+        id: `w-init-${Date.now()}`,
+        time: nowTime(),
+        sender: 'JalMitra Bot',
+        message: 'Cluster #B4 telemetry active. Monitoring municipal inlet pressure & sump levels across 4 societies.',
+        direction: 'OUTBOUND',
+      },
     ]);
   };
 
+  // ---------- Derived values ----------
   const totalOrdered = buildings.reduce((sum, b) => sum + b.orderedLiters, 0);
   const totalDelivered = buildings.reduce((sum, b) => sum + b.deliveredLiters, 0);
-  const poolSavingsInr = totalOrdered > 0 ? Math.round((totalOrdered / 1000) * 95) : 0;
+  const totalFlow = Math.round(buildings.reduce((sum, b) => sum + b.flowLpm, 0) * 10) / 10;
+  const poolSavingsInr = totalOrdered > 0 ? Math.round((totalOrdered / 1000) * SAVINGS_PER_KL) : 0;
 
-  const getStatusBadge = (status: Building['pipelineStatus']) => {
-    if (status === 'FLOWING') return { bg: '#064e3b', color: '#34d399', label: 'MUNICIPAL FLOWING' };
-    if (status === 'CUT') return { bg: '#7f1d1d', color: '#f87171', label: 'SUPPLY CUT' };
-    if (status === 'TANKER_EN_ROUTE') return { bg: '#1e3a8a', color: '#60a5fa', label: 'TANKER EN ROUTE' };
-    return { bg: '#78350f', color: '#fbbf24', label: 'UNLOADING LIVE' };
+  const getStatusBadge = (status: PipelineStatus) => {
+    switch (status) {
+      case 'FLOWING': return { bg: '#064e3b', color: '#34d399', label: 'MUNICIPAL FLOWING', border: '#10b981' };
+      case 'CUT': return { bg: '#7f1d1d', color: '#f87171', label: 'SUPPLY CUT', border: '#ef4444' };
+      case 'TANKER_EN_ROUTE': return { bg: '#1e3a8a', color: '#60a5fa', label: 'TANKER EN ROUTE', border: '#3b82f6' };
+      case 'UNLOADING': return { bg: '#78350f', color: '#fbbf24', label: 'UNLOADING LIVE', border: '#f59e0b' };
+      case 'VERIFIED': return { bg: '#064e3b', color: '#34d399', label: 'VERIFIED', border: '#10b981' };
+      default: return { bg: '#7f1d1d', color: '#fca5a5', label: 'DISPUTED', border: '#ef4444' };
+    }
   };
+
+  const btn = (active: boolean, color: string): React.CSSProperties => ({
+    padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600,
+    fontSize: '0.82rem', background: active ? color : '#1e293b', color: '#fff',
+  });
 
   return (
     <div style={{ minHeight: '100vh', background: '#0b1120', color: '#f8fafc', fontFamily: 'system-ui, sans-serif', padding: '18px' }}>
@@ -390,10 +408,7 @@ export default function App() {
               style={{
                 background: poolState === 'DISPUTED' ? '#7f1d1d' : '#312e81',
                 color: poolState === 'DISPUTED' ? '#fca5a5' : '#c7d2fe',
-                padding: '4px 10px',
-                borderRadius: '999px',
-                fontSize: '0.8rem',
-                fontWeight: 700,
+                padding: '4px 10px', borderRadius: '999px', fontSize: '0.8rem', fontWeight: 700,
               }}
             >
               STATE: {poolState}
@@ -404,33 +419,24 @@ export default function App() {
           </p>
         </div>
 
-        {/* Shared Contract Demo Trigger Buttons */}
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            onClick={handleTriggerCron}
-            style={{ padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem', background: poolState === 'POLLING' ? '#ef4444' : '#1e293b', color: '#fff' }}
-          >
-            1. Simulate 6:30 AM Cron
+          <button type="button" onClick={handleTriggerCron} style={btn(poolState === 'POLLING', '#ef4444')}>
+            1. Simulate Municipal Cut
           </button>
-          <button
-            type="button"
-            onClick={handleForceCutoff}
-            style={{ padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem', background: poolState === 'EN_ROUTE' ? '#2563eb' : '#1e293b', color: '#fff' }}
-          >
+          <button type="button" onClick={handleForceCutoff} style={btn(poolState === 'EN_ROUTE', '#2563eb')}>
             2. Fast-Forward Poll Cutoff
           </button>
           <button
             type="button"
             onClick={() => handleSimulateUnload(false)}
-            style={{ padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem', background: (poolState === 'UNLOADING' && !fraudMode) || poolState === 'VERIFIED' ? '#10b981' : '#1e293b', color: '#fff' }}
+            style={btn((poolState === 'UNLOADING' && !fraudMode) || poolState === 'VERIFIED', '#10b981')}
           >
             3. Simulate Tanker Unload
           </button>
           <button
             type="button"
             onClick={() => handleSimulateUnload(true)}
-            style={{ padding: '9px 13px', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem', background: poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode) ? '#dc2626' : '#1e293b', color: '#fff' }}
+            style={btn(poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode), '#dc2626')}
           >
             3b. Short-Delivery Fraud
           </button>
@@ -444,22 +450,25 @@ export default function App() {
         </div>
       </header>
 
-      {/* Backend Sync Bar (Pre-wired to Person A's Lambda Function URL) */}
+      {/* Backend Sync Bar */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#111827', border: '1px solid #1f2937', borderRadius: '8px', padding: '8px 14px', marginBottom: '18px', flexWrap: 'wrap', gap: '10px', fontSize: '0.8rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           <span style={{ color: '#94a3b8' }}>Data Source:</span>
           <button
             type="button"
-            onClick={() => setApiMode(apiMode === 'DEMO' ? 'LIVE' : 'DEMO')}
+            onClick={() => {
+              if (apiMode === 'LIVE') liveActive.current = false;
+              setApiMode(apiMode === 'DEMO' ? 'LIVE' : 'DEMO');
+            }}
             style={{ background: apiMode === 'DEMO' ? '#065f46' : '#1d4ed8', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 10px', fontWeight: 600, cursor: 'pointer' }}
           >
-            {apiMode === 'DEMO' ? 'Local Simulator (Active)' : 'Person A Live API (Active)'}
+            {apiMode === 'DEMO' ? 'Local Simulator (Active)' : 'Live API (Active)'}
           </button>
           {apiMode === 'LIVE' && (
             <>
               <input
                 type="text"
-                placeholder="Paste Person A Lambda Function URL..."
+                placeholder="Paste Lambda Function URL..."
                 value={liveEndpoint}
                 onChange={(e) => setLiveEndpoint(e.target.value)}
                 style={{ background: '#1e293b', border: '1px solid #334155', color: '#fff', borderRadius: '6px', padding: '4px 10px', width: '320px' }}
@@ -472,21 +481,17 @@ export default function App() {
                   background: telemetrySource === 'LIVE_SENSOR' ? '#064e3b' : '#451a03',
                   color: telemetrySource === 'LIVE_SENSOR' ? '#34d399' : '#fbbf24',
                   border: `1px solid ${telemetrySource === 'LIVE_SENSOR' ? '#059669' : '#b45309'}`,
-                  padding: '3px 9px',
-                  borderRadius: '999px',
-                  fontSize: '0.74rem',
-                  fontWeight: 700,
+                  padding: '3px 9px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700,
                 }}
               >
-                {telemetrySource === 'LIVE_SENSOR'
-                  ? '🟢 TELEMETRY: LIVE ESP32 / AWS'
-                  : '🟡 TELEMETRY: LOCAL DEMO FALLBACK'}
+                {telemetrySource === 'LIVE_SENSOR' ? '🟢 TELEMETRY: LIVE ESP32 / AWS' : '🟡 TELEMETRY: LOCAL DEMO FALLBACK'}
               </span>
             </>
           )}
         </div>
         <div style={{ color: '#94a3b8' }}>
-          Assigned Tanker: <strong style={{ color: '#38bdf8' }}>{tankerPlate}</strong> • Pooled Volume: <strong style={{ color: '#10b981' }}>{totalOrdered.toLocaleString()} L</strong>
+          Assigned Tanker: <strong style={{ color: '#38bdf8' }}>{tankerPlate}</strong> • Pooled Volume:{' '}
+          <strong style={{ color: '#10b981' }}>{totalOrdered.toLocaleString()} L</strong>
         </div>
       </div>
 
@@ -495,20 +500,19 @@ export default function App() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: poolState === 'UNLOADING' ? '#10b981' : '#38bdf8', display: 'inline-block' }} />
           <strong>ESP32 Live Flow Sensor (YF-DN40):</strong>
-          <span style={{ color: '#38bdf8', fontWeight: 700 }}>
-            {buildings.reduce((sum, b) => sum + b.flowLpm, 0)} L/min
-          </span>
+          <span style={{ color: '#38bdf8', fontWeight: 700 }}>{totalFlow} L/min</span>
         </div>
         <div style={{ color: '#94a3b8' }}>
-          Telemetry Source: <strong style={{ color: '#e2e8f0' }}>Wokwi Virtual ESP32 → AWS Lambda</strong> • Total Metered: <strong style={{ color: '#10b981' }}>{totalDelivered.toLocaleString()} L</strong>
+          Telemetry Source: <strong style={{ color: '#e2e8f0' }}>Wokwi Virtual ESP32 → AWS Lambda</strong> • Total Metered:{' '}
+          <strong style={{ color: '#10b981' }}>{totalDelivered.toLocaleString()} L</strong>
         </div>
       </div>
 
-      {/* Main 2-Column Workspace: Cluster B4 Map + Live WhatsApp Pool Tracker */}
+      {/* Main 2-Column Workspace */}
       <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: '18px', marginBottom: '18px' }}>
-        {/* Left: Cluster B4 Neighborhood Topology */}
+        {/* Left: Society grid */}
         <div style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: '12px', padding: '16px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '6px' }}>
             <h2 style={{ margin: 0, fontSize: '1.05rem' }}>🗺️ Cluster B4 Society Grid (4 Societies)</h2>
             <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Green = Flowing • Red = Cut • Blue = Tanker</span>
           </div>
@@ -516,25 +520,8 @@ export default function App() {
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             {buildings.map((b) => {
               const badge = getStatusBadge(b.pipelineStatus);
-              const borderColor =
-                b.pipelineStatus === 'FLOWING'
-                  ? '#10b981'
-                  : b.pipelineStatus === 'CUT'
-                  ? '#ef4444'
-                  : b.pipelineStatus === 'TANKER_EN_ROUTE'
-                  ? '#3b82f6'
-                  : '#f59e0b';
-
               return (
-                <div
-                  key={b.id}
-                  style={{
-                    background: '#1e293b',
-                    border: `2px solid ${borderColor}`,
-                    borderRadius: '10px',
-                    padding: '12px',
-                  }}
-                >
+                <div key={b.id} style={{ background: '#1e293b', border: `2px solid ${badge.border}`, borderRadius: '10px', padding: '12px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px' }}>
                     <div>
                       <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>{b.name}</div>
@@ -555,8 +542,7 @@ export default function App() {
                     <div style={{ background: '#0f172a', height: '7px', borderRadius: '4px', overflow: 'hidden' }}>
                       <div
                         style={{
-                          width: `${b.sumpPercent}%`,
-                          height: '100%',
+                          width: `${b.sumpPercent}%`, height: '100%',
                           background: b.sumpPercent < 30 ? '#ef4444' : '#38bdf8',
                           transition: 'width 0.4s',
                         }}
@@ -576,7 +562,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Right: Live WhatsApp Pool Tracker & Stream */}
+        {/* Right: WhatsApp tracker */}
         <div style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: '12px', padding: '16px', display: 'flex', flexDirection: 'column' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
             <h2 style={{ margin: 0, fontSize: '1.05rem' }}>💬 Live WhatsApp Pool Tracker</h2>
@@ -587,45 +573,44 @@ export default function App() {
             )}
           </div>
 
-          {/* Opt-In Status Pills */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '12px' }}>
             {buildings.map((b) => {
               const icon = b.optInStatus === 'OPTED_IN' ? '✅' : b.optInStatus === 'DECLINED' ? '❌' : '⏳';
+              const liters = b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0 ? ` (${b.orderedLiters.toLocaleString()} L)` : '';
               return (
                 <div key={b.id} style={{ background: '#1e293b', padding: '8px', borderRadius: '8px', textAlign: 'center', fontSize: '0.75rem' }}>
                   <div style={{ fontWeight: 700 }}>{b.id}</div>
-                  <div style={{ margin: '3px 0' }}>{icon} {b.optInStatus}</div>
-                  <div style={{ color: '#38bdf8' }}>{b.orderedLiters > 0 ? `${b.orderedLiters.toLocaleString()} L` : '—'}</div>
+                  <div style={{ margin: '3px 0' }}>{icon} {b.optInStatus}{liters}</div>
                 </div>
               );
             })}
           </div>
 
-          {/* Live Message Log */}
           <div style={{ background: '#0b1120', borderRadius: '8px', padding: '10px', flex: 1, maxHeight: '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {waLogs.map((log) => (
-              <div
-                key={log.id}
-                style={{
-                  background: log.sender.includes('FRAUD') ? '#450a0a' : log.direction === 'INBOUND' ? '#1e293b' : '#0f2942',
-                  borderLeft: `3px solid ${log.sender.includes('FRAUD') ? '#ef4444' : log.direction === 'INBOUND' ? '#10b981' : '#38bdf8'}`,
-                  padding: '8px 10px',
-                  borderRadius: '6px',
-                  fontSize: '0.8rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', color: '#94a3b8', marginBottom: '2px' }}>
-                  <strong>{log.sender}</strong>
-                  <span>{log.time}</span>
+            {waLogs.map((log) => {
+              const isFraud = log.sender.includes('FRAUD');
+              return (
+                <div
+                  key={log.id}
+                  style={{
+                    background: isFraud ? '#450a0a' : log.direction === 'INBOUND' ? '#1e293b' : '#0f2942',
+                    borderLeft: `3px solid ${isFraud ? '#ef4444' : log.direction === 'INBOUND' ? '#10b981' : '#38bdf8'}`,
+                    padding: '8px 10px', borderRadius: '6px', fontSize: '0.8rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', color: '#94a3b8', marginBottom: '2px' }}>
+                    <strong>{log.sender}</strong>
+                    <span>{log.time}</span>
+                  </div>
+                  <div>{log.message}</div>
                 </div>
-                <div>{log.message}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </section>
 
-      {/* Bottom: Sensor Audit & Savings Ledger Table */}
+      {/* Bottom: Audit & Savings Ledger */}
       <section style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: '12px', padding: '16px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
           <h2 style={{ margin: 0, fontSize: '1.05rem' }}>📊 IoT Audit &amp; Bulk Pooling Savings Ledger</h2>
@@ -649,8 +634,9 @@ export default function App() {
             <tbody>
               {buildings.map((b) => {
                 const variance = b.deliveredLiters - b.orderedLiters;
-                const saving = b.orderedLiters > 0 ? Math.round((b.orderedLiters / 1000) * 95) : 0;
-                const isShortDelivery = poolState === 'DISPUTED' && variance < 0;
+                const saving = b.orderedLiters > 0 ? Math.round((b.orderedLiters / 1000) * SAVINGS_PER_KL) : 0;
+                const isShort = poolState === 'DISPUTED' && variance < 0;
+                const withheld = isShort ? Math.round((-variance / 1000) * SAVINGS_PER_KL) : 0;
 
                 return (
                   <tr key={b.id} style={{ borderBottom: '1px solid #1e293b' }}>
@@ -659,32 +645,28 @@ export default function App() {
                       {b.isClusterLead ? '★ Cluster Lead' : 'Member'}
                     </td>
                     <td style={{ padding: '10px' }}>{b.orderedLiters.toLocaleString()} L</td>
-                    <td style={{ padding: '10px', color: isShortDelivery ? '#f87171' : '#38bdf8', fontWeight: 600 }}>
+                    <td style={{ padding: '10px', color: isShort ? '#f87171' : '#38bdf8', fontWeight: 600 }}>
                       {b.deliveredLiters.toLocaleString()} L
                     </td>
                     <td
                       style={{
                         padding: '10px',
-                        fontWeight: isShortDelivery ? 700 : 400,
-                        color:
-                          b.orderedLiters === 0
-                            ? '#64748b'
-                            : variance === 0
-                            ? '#10b981'
-                            : isShortDelivery
-                            ? '#ef4444'
-                            : '#f59e0b',
+                        fontWeight: isShort ? 700 : 400,
+                        color: b.orderedLiters === 0 ? '#64748b' : variance === 0 ? '#10b981' : isShort ? '#ef4444' : '#f59e0b',
                       }}
                     >
                       {b.orderedLiters === 0
                         ? '—'
                         : variance === 0
                         ? '0 L (100% Verified)'
-                        : isShortDelivery
+                        : isShort
                         ? `${variance.toLocaleString()} L (SHORT-DELIVERY ALERT)`
                         : `${variance.toLocaleString()} L (In Progress)`}
                     </td>
-                    <td style={{ padding: '10px', color: '#10b981', fontWeight: 600 }}>₹{saving}</td>
+                    <td style={{ padding: '10px', color: '#10b981', fontWeight: 600 }}>
+                      ₹{saving.toLocaleString()}
+                      {isShort && <span style={{ color: '#f87171' }}> (₹{withheld} Payout Withheld)</span>}
+                    </td>
                   </tr>
                 );
               })}
