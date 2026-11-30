@@ -37,8 +37,11 @@ interface WhatsAppLog {
 const ORDERS: Record<BuildingId, number> = { OAKWOOD: 10000, GREENVIEW: 8000, SUNSHINE: 0, METRO: 7000 };
 const FULL_SUMP = 92;
 const LOCAL_FLOW_LPM = 112;
+// Button 1: a Wokwi municipal reading below this means "water cut"
+const CUT_THRESHOLD_LPM = 15;
+// Button 3: how long to wait for Wokwi flow before falling back to the scripted 112 L/min
+const WAIT_FOR_WOKWI_SECS = 8;
 // Demo pacing: litres added per second = flow (L/min) x DEMO_SPEEDUP.
-// Raise it to go faster, lower it to go slower.
 const DEMO_SPEEDUP = 10;
 const SAVINGS_PER_KL = 95;
 const SHORT_LITERS = 1500;
@@ -46,12 +49,19 @@ const TANKER = 'MH-12-AB-1234';
 
 const nowTime = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+// Crisis picture: 3 low sumps with supply cut, Sunshine fine at 75%
 const makeBase = (): Building[] => [
   { id: 'OAKWOOD', name: 'Oakwood Apts', sumpPercent: 18, startSump: 18, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: true },
   { id: 'GREENVIEW', name: 'Greenview Towers', sumpPercent: 22, startSump: 22, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
   { id: 'SUNSHINE', name: 'Sunshine Residency', sumpPercent: 75, startSump: 75, flowLpm: 0, pipelineStatus: 'FLOWING', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
   { id: 'METRO', name: 'Metro Heights', sumpPercent: 30, startSump: 30, flowLpm: 0, pipelineStatus: 'CUT', optInStatus: 'PENDING', orderedLiters: 0, deliveredLiters: 0, isClusterLead: false },
 ];
+
+// Normal day: municipal water flowing, sumps healthy, no tanker needed
+const makeNormal = (): Building[] => {
+  const sumps: Record<BuildingId, number> = { OAKWOOD: 64, GREENVIEW: 58, SUNSHINE: 71, METRO: 61 };
+  return makeBase().map((b) => ({ ...b, sumpPercent: sumps[b.id], startSump: sumps[b.id], pipelineStatus: 'FLOWING' as const }));
+};
 
 const sumpFor = (b: Building, delivered: number) =>
   b.orderedLiters > 0
@@ -62,7 +72,6 @@ const targetFor = (b: Building, fraud: boolean) =>
   fraud && b.id === 'METRO' ? Math.max(0, b.orderedLiters - SHORT_LITERS) : b.orderedLiters;
 
 // Sequential fill: one tanker total is poured into the opted-in societies in order
-// (Oakwood -> Greenview -> Metro). Only the society currently filling shows flow.
 const applyTanker = (list: Building[], total: number, fraud: boolean, flowNow: number): Building[] => {
   let remaining = total;
   let currentTaken = false;
@@ -82,7 +91,7 @@ const applyTanker = (list: Building[], total: number, fraud: boolean, flowNow: n
       status = 'UNLOADING';
       flow = flowNow;
     } else {
-      status = 'TANKER_EN_ROUTE'; // waiting in the queue
+      status = 'TANKER_EN_ROUTE';
     }
     return { ...b, deliveredLiters: delivered, sumpPercent: sumpFor(b, delivered), flowLpm: flow, pipelineStatus: status };
   });
@@ -114,13 +123,17 @@ export default function App() {
 
   const idCounter = useRef(0);
   const timeouts = useRef<number[]>([]);
-  const liveActive = useRef(false);
-  const liveDone = useRef(false);
   const liveFlowRef = useRef(0);
   const tankerTotal = useRef(0); // total litres poured by the tanker so far
-  const localLock = useRef(false);
+  const localLock = useRef(false); // true only during 3b (scripted fraud): Wokwi ignored
   const vendorCut = useRef(false);
   const zeroTicks = useRef(0);
+  const waitTicks = useRef(0);
+  const checkId = useRef(0); // cancels a pending button-1 sensor read if Reset/another button is pressed
+  // Which stage is allowed to read Wokwi flow: none (IDLE), waiting for tanker (EN_ROUTE), or unloading (UNLOAD)
+  const phaseRef = useRef<'IDLE' | 'EN_ROUTE' | 'UNLOAD'>('IDLE');
+  // Where unload flow comes from: waiting for Wokwi, Wokwi live, or scripted local
+  const unloadSource = useRef<'WAIT' | 'LIVE' | 'LOCAL'>('WAIT');
 
   const addLog = useCallback((sender: string, message: string, direction: 'OUTBOUND' | 'INBOUND') => {
     idCounter.current += 1;
@@ -146,18 +159,35 @@ export default function App() {
       .catch(() => setSyncStatus(`CORS/Network blocked on ${path}`));
   };
 
+  // One-off read of the Wokwi sensor number (used by button 1). Returns null if unavailable.
+  const readSensor = async (): Promise<number | null> => {
+    if (apiMode !== 'LIVE' || !liveEndpoint.trim()) return null;
+    const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
+    try {
+      const res = await fetch(`${cleanBase}/state`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const v = parseFloat(data.live_flow_lpm);
+      return Number.isFinite(v) ? v : null;
+    } catch {
+      return null;
+    }
+  };
+
   const takeLocalControl = () => {
-    liveActive.current = false;
-    liveDone.current = false;
+    checkId.current += 1;
     liveFlowRef.current = 0;
     tankerTotal.current = 0;
     vendorCut.current = false;
     zeroTicks.current = 0;
+    waitTicks.current = 0;
+    unloadSource.current = 'WAIT';
+    phaseRef.current = 'IDLE';
     setShortStop(false);
     setTelemetrySource('LOCAL_FALLBACK');
   };
 
-  // 1. Poll GET /state every 3s. Only reads flow + votes; it no longer drives delivered litres.
+  // 1. Poll GET /state every 3s. Wokwi flow is only used after button 2 or button 3.
   useEffect(() => {
     if (apiMode !== 'LIVE' || !liveEndpoint.trim()) return;
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
@@ -176,50 +206,55 @@ export default function App() {
         const data = await res.json();
         if (localLock.current) return; // lock may have been set while this request was in flight
         const liveFlow = parseFloat(data.live_flow_lpm ?? '0') || 0;
-        const activeId = String(data.active_sensor_building || '').toUpperCase();
         liveFlowRef.current = liveFlow;
+        const phase = phaseRef.current;
 
-        if (liveFlow <= 0 && !liveActive.current) {
-          setSyncStatus((s) => (s.startsWith('Sending') ? s : 'Connected • 200 OK (/state, waiting for ESP32 flow)'));
+        // Not in a tanker stage: just show the reading, never take over
+        if (phase === 'IDLE') {
+          setSyncStatus(`Connected • 200 OK (/state, sensor ${liveFlow} L/min)`);
           return;
         }
 
-        if (!liveActive.current) {
-          // first moment the sensor starts streaming: start a fresh sequential fill
-          liveActive.current = true;
-          liveDone.current = false;
+        // Button 2 done: tanker en route. Wokwi starting to stream = tanker unloading begins.
+        if (phase === 'EN_ROUTE') {
+          if (liveFlow <= 0) {
+            setSyncStatus('Connected • 200 OK (/state, waiting for Wokwi tanker flow)');
+            return;
+          }
+          phaseRef.current = 'UNLOAD';
+          unloadSource.current = 'LIVE';
           tankerTotal.current = 0;
+          zeroTicks.current = 0;
+          setPoolState('UNLOADING');
+          setPollSecondsLeft(0);
+          addLog(
+            'IoT Sensor (ESP32)',
+            `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into Cluster #B4 sumps...`,
+            'OUTBOUND'
+          );
         }
 
+        // Button 3: waiting for Wokwi to start streaming
+        if (unloadSource.current === 'WAIT') {
+          if (liveFlow <= 0) {
+            setSyncStatus('Unload started • waiting for Wokwi flow...');
+            return;
+          }
+          unloadSource.current = 'LIVE';
+        }
+
+        if (unloadSource.current === 'LOCAL') return; // button 3 fell back to the scripted flow
+
         setTelemetrySource('LIVE_SENSOR');
-        setSyncStatus(`Live ESP32 Sync • ${liveFlow} L/min (${activeId || 'CLUSTER#B4'})`);
-        if (liveDone.current) return; // finished: ignore further pings until reset
-
-        setPoolState('UNLOADING');
-        setPollSecondsLeft(0);
+        setSyncStatus(`Live ESP32 Sync • ${liveFlow} L/min`);
         if (data.vendor) setTankerPlate(String(data.vendor));
-
-        // Only take votes / lead from the backend; litres always come from local ORDERS
-        setBuildings((prev) =>
-          prev.map((p) => {
-            const b = (data.buildings && data.buildings[p.id]) || {};
-            const vote = String(b.vote || '').toUpperCase();
-            const declined = vote === 'NO' || p.id === 'SUNSHINE';
-            return {
-              ...p,
-              orderedLiters: declined ? 0 : ORDERS[p.id],
-              optInStatus: declined ? 'DECLINED' : 'OPTED_IN',
-              isClusterLead: data.cluster_lead ? String(data.cluster_lead).toUpperCase() === p.id : p.isClusterLead,
-            };
-          })
-        );
       } catch (err) {
         setSyncStatus(`Poll error: ${err instanceof Error ? err.message : 'Network/CORS'}`);
       }
     }, 3000);
 
     return () => clearInterval(pollInterval);
-  }, [apiMode, liveEndpoint]);
+  }, [apiMode, liveEndpoint, addLog]);
 
   // 2a. Poll countdown
   useEffect(() => {
@@ -232,9 +267,20 @@ export default function App() {
   useEffect(() => {
     if (poolState !== 'UNLOADING') return;
     const t = setInterval(() => {
-      const isLocal = telemetrySource === 'LOCAL_FALLBACK';
-      const flow = vendorCut.current ? 0 : isLocal ? LOCAL_FLOW_LPM : liveFlowRef.current;
-      const fraud = isLocal && fraudMode;
+      let flow = 0;
+      if (!vendorCut.current) {
+        if (unloadSource.current === 'WAIT') {
+          waitTicks.current += 1;
+          if (waitTicks.current >= WAIT_FOR_WOKWI_SECS) {
+            unloadSource.current = 'LOCAL'; // no Wokwi flow arrived: scripted fallback
+            setTelemetrySource('LOCAL_FALLBACK');
+          }
+        } else if (unloadSource.current === 'LOCAL') {
+          flow = LOCAL_FLOW_LPM;
+        } else {
+          flow = liveFlowRef.current;
+        }
+      }
       if (flow > 0) {
         tankerTotal.current += flow * DEMO_SPEEDUP;
         zeroTicks.current = 0;
@@ -242,21 +288,20 @@ export default function App() {
         zeroTicks.current += 1;
         if (zeroTicks.current >= 5) setShortStop(true); // flow died before everyone was filled
       }
-      setBuildings((prev) => applyTanker(prev, tankerTotal.current, fraud, flow));
+      setBuildings((prev) => applyTanker(prev, tankerTotal.current, fraudMode, flow));
     }, 1000);
     return () => clearInterval(t);
-  }, [poolState, telemetrySource, fraudMode]);
+  }, [poolState, fraudMode]);
 
   // 2c. Completion -> VERIFIED or DISPUTED
   useEffect(() => {
     if (poolState !== 'UNLOADING' || tankerTotal.current <= 0) return;
-    const localFraud = telemetrySource === 'LOCAL_FALLBACK' && fraudMode;
     const opted = buildings.filter((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
     if (opted.length === 0) return;
-    const allDone = opted.every((b) => b.deliveredLiters >= targetFor(b, localFraud));
+    const allDone = opted.every((b) => b.deliveredLiters >= targetFor(b, fraudMode));
     if (!allDone && !shortStop) return;
 
-    if (telemetrySource === 'LIVE_SENSOR') liveDone.current = true;
+    phaseRef.current = 'IDLE'; // finished: Wokwi no longer drives the dashboard until the next stage
 
     const totalOrd = buildings.reduce((s, b) => s + b.orderedLiters, 0);
     const totalDel = buildings.reduce((s, b) => s + b.deliveredLiters, 0);
@@ -288,20 +333,47 @@ export default function App() {
         'OUTBOUND'
       );
     }
-  }, [buildings, poolState, telemetrySource, fraudMode, shortStop, addLog]);
+  }, [buildings, poolState, fraudMode, shortStop, addLog]);
 
   // ---------- Demo triggers ----------
-  const handleTriggerCron = () => {
-    callBackend('/demo/trigger-cron');
+
+  // Button 1: read the Wokwi number. Below the threshold = water cut, otherwise normal supply.
+  const handleTriggerCron = async () => {
     clearScheduled();
     takeLocalControl();
     localLock.current = false;
+    const myCheck = checkId.current;
     setFraudMode(false);
+    setPollSecondsLeft(0);
+    setTankerPlate('—');
+    setPoolState('IDLE');
+    setBuildings(makeBase());
+    setSyncStatus('Reading municipal inlet sensor...');
+
+    const reading = await readSensor();
+    if (myCheck !== checkId.current) return; // Reset or another button was pressed meanwhile
+
+    if (reading !== null) {
+      addLog('IoT Sensor (ESP32)', `📡 Municipal inlet reading: ${reading} L/min`, 'OUTBOUND');
+    }
+
+    // Normal supply: no tanker needed
+    if (reading !== null && reading >= CUT_THRESHOLD_LPM) {
+      setBuildings(makeNormal());
+      setPoolState('MUNICIPAL_ACTIVE');
+      setSyncStatus(`Connected • 200 OK (municipal inlet ${reading} L/min)`);
+      addLog(
+        'JalMitra Bot',
+        `✅ Municipal supply is flowing normally (${reading} L/min). No tanker pool needed.`,
+        'OUTBOUND'
+      );
+      return;
+    }
+
+    // Supply cut: start the bot and the poll
+    callBackend('/demo/trigger-cron');
     setPoolState('POLLING');
     setPollSecondsLeft(300);
-    setTankerPlate('—');
-    setBuildings(makeBase());
-
     addLog(
       'JalMitra Bot',
       '🚨 Municipal supply cut detected in Cluster #B4! Reply "YES <liters>" or "NO" before cutoff to join bulk tanker pool.',
@@ -327,6 +399,7 @@ export default function App() {
     clearScheduled();
     takeLocalControl();
     localLock.current = false;
+    phaseRef.current = 'EN_ROUTE'; // from here, Wokwi flow starts the unload
     setFraudMode(false);
     setPollSecondsLeft(0);
     setPoolState('EN_ROUTE');
@@ -346,11 +419,19 @@ export default function App() {
     );
   };
 
+  // Button 3: Wokwi-driven (falls back to scripted). Button 3b: scripted fraud, Wokwi ignored.
   const handleSimulateUnload = (simulateShortDelivery = false) => {
     callBackend('/demo/simulate-unload');
     clearScheduled();
     takeLocalControl();
-    localLock.current = true;
+    phaseRef.current = 'UNLOAD';
+    if (simulateShortDelivery) {
+      localLock.current = true;
+      unloadSource.current = 'LOCAL';
+    } else {
+      localLock.current = false;
+      unloadSource.current = 'WAIT';
+    }
     setFraudMode(simulateShortDelivery);
     setPollSecondsLeft(0);
     setTankerPlate(TANKER);
@@ -481,10 +562,7 @@ export default function App() {
           <span style={{ color: '#94a3b8' }}>Data Source:</span>
           <button
             type="button"
-            onClick={() => {
-              if (apiMode === 'LIVE') liveActive.current = false;
-              setApiMode(apiMode === 'DEMO' ? 'LIVE' : 'DEMO');
-            }}
+            onClick={() => setApiMode(apiMode === 'DEMO' ? 'LIVE' : 'DEMO')}
             style={{ background: apiMode === 'DEMO' ? '#065f46' : '#1d4ed8', color: '#fff', border: 'none', borderRadius: '6px', padding: '4px 10px', fontWeight: 600, cursor: 'pointer' }}
           >
             {apiMode === 'DEMO' ? 'Local Simulator (Active)' : 'Live API (Active)'}
