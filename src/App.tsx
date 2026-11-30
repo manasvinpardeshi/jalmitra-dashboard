@@ -34,12 +34,10 @@ interface WhatsAppLog {
   direction: 'OUTBOUND' | 'INBOUND';
 }
 
-//const BUILDING_IDS: BuildingId[] = ['OAKWOOD', 'GREENVIEW', 'SUNSHINE', 'METRO'];
 const ORDERS: Record<BuildingId, number> = { OAKWOOD: 10000, GREENVIEW: 8000, SUNSHINE: 0, METRO: 7000 };
 const FULL_SUMP = 92;
 const LOCAL_FLOW_LPM = 112;
 // Demo pacing: litres added per second = flow (L/min) x DEMO_SPEEDUP.
-// At 74.8 L/min and 10 => ~748 L/s: Oakwood ~13s, Greenview ~11s, Metro ~9s.
 // Raise it to go faster, lower it to go slower.
 const DEMO_SPEEDUP = 10;
 const SAVINGS_PER_KL = 95;
@@ -100,6 +98,7 @@ export default function App() {
   );
   const [syncStatus, setSyncStatus] = useState<string>('Ready');
   const [fraudMode, setFraudMode] = useState<boolean>(false);
+  const [shortStop, setShortStop] = useState<boolean>(false);
   const [telemetrySource, setTelemetrySource] = useState<'LIVE_SENSOR' | 'LOCAL_FALLBACK'>('LOCAL_FALLBACK');
 
   const [buildings, setBuildings] = useState<Building[]>(makeBase);
@@ -120,6 +119,8 @@ export default function App() {
   const liveFlowRef = useRef(0);
   const tankerTotal = useRef(0); // total litres poured by the tanker so far
   const localLock = useRef(false);
+  const vendorCut = useRef(false);
+  const zeroTicks = useRef(0);
 
   const addLog = useCallback((sender: string, message: string, direction: 'OUTBOUND' | 'INBOUND') => {
     idCounter.current += 1;
@@ -150,6 +151,9 @@ export default function App() {
     liveDone.current = false;
     liveFlowRef.current = 0;
     tankerTotal.current = 0;
+    vendorCut.current = false;
+    zeroTicks.current = 0;
+    setShortStop(false);
     setTelemetrySource('LOCAL_FALLBACK');
   };
 
@@ -159,17 +163,18 @@ export default function App() {
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
 
     const pollInterval = setInterval(async () => {
-  if (localLock.current) {
-    setSyncStatus('Local demo running • Wokwi ignored (press Reset to hand back)');
-    return;
-  }
-  try {
-    const res = await fetch(`${cleanBase}/state`);
+      if (localLock.current) {
+        setSyncStatus('Local demo running • Wokwi ignored (press Reset to hand back)');
+        return;
+      }
+      try {
+        const res = await fetch(`${cleanBase}/state`);
         if (!res.ok) {
           setSyncStatus(`Poll HTTP ${res.status} (/state)`);
           return;
         }
         const data = await res.json();
+        if (localLock.current) return; // lock may have been set while this request was in flight
         const liveFlow = parseFloat(data.live_flow_lpm ?? '0') || 0;
         const activeId = String(data.active_sensor_building || '').toUpperCase();
         liveFlowRef.current = liveFlow;
@@ -194,7 +199,7 @@ export default function App() {
         setPollSecondsLeft(0);
         if (data.vendor) setTankerPlate(String(data.vendor));
 
-        // Only take votes / ordered litres / lead from the backend; fall back to the demo orders
+        // Only take votes / lead from the backend; litres always come from local ORDERS
         setBuildings((prev) =>
           prev.map((p) => {
             const b = (data.buildings && data.buildings[p.id]) || {};
@@ -223,14 +228,20 @@ export default function App() {
     return () => clearInterval(t);
   }, [poolState]);
 
-  // 2b. Unload tick (every 1s, both live and local): pour the tanker flow in, society by society
+  // 2b. Unload tick (every 1s): pour the tanker flow in, society by society
   useEffect(() => {
     if (poolState !== 'UNLOADING') return;
     const t = setInterval(() => {
       const isLocal = telemetrySource === 'LOCAL_FALLBACK';
-      const flow = isLocal ? LOCAL_FLOW_LPM : liveFlowRef.current;
+      const flow = vendorCut.current ? 0 : isLocal ? LOCAL_FLOW_LPM : liveFlowRef.current;
       const fraud = isLocal && fraudMode;
-      if (flow > 0) tankerTotal.current += flow * DEMO_SPEEDUP;
+      if (flow > 0) {
+        tankerTotal.current += flow * DEMO_SPEEDUP;
+        zeroTicks.current = 0;
+      } else if (tankerTotal.current > 0) {
+        zeroTicks.current += 1;
+        if (zeroTicks.current >= 5) setShortStop(true); // flow died before everyone was filled
+      }
       setBuildings((prev) => applyTanker(prev, tankerTotal.current, fraud, flow));
     }, 1000);
     return () => clearInterval(t);
@@ -239,27 +250,34 @@ export default function App() {
   // 2c. Completion -> VERIFIED or DISPUTED
   useEffect(() => {
     if (poolState !== 'UNLOADING' || tankerTotal.current <= 0) return;
-    const fraud = telemetrySource === 'LOCAL_FALLBACK' && fraudMode;
+    const localFraud = telemetrySource === 'LOCAL_FALLBACK' && fraudMode;
     const opted = buildings.filter((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
     if (opted.length === 0) return;
-    if (!opted.every((b) => b.deliveredLiters >= targetFor(b, fraud))) return;
+    const allDone = opted.every((b) => b.deliveredLiters >= targetFor(b, localFraud));
+    if (!allDone && !shortStop) return;
 
     if (telemetrySource === 'LIVE_SENSOR') liveDone.current = true;
 
     const totalOrd = buildings.reduce((s, b) => s + b.orderedLiters, 0);
     const totalDel = buildings.reduce((s, b) => s + b.deliveredLiters, 0);
     const saved = Math.round((totalOrd / 1000) * SAVINGS_PER_KL);
+    const shorted = opted.filter((b) => b.deliveredLiters < b.orderedLiters);
 
-    if (fraud) {
-      const metro = buildings.find((b) => b.id === 'METRO');
-      const got = metro ? metro.deliveredLiters : 0;
-      const ordered = metro ? metro.orderedLiters : 0;
-      const deficit = ordered - got;
+    if (shorted.length > 0) {
+      const first = shorted[0];
+      const deficit = shorted.reduce((s, b) => s + (b.orderedLiters - b.deliveredLiters), 0);
       const withheld = Math.round((deficit / 1000) * SAVINGS_PER_KL);
+      setBuildings((prev) =>
+        prev.map((b) =>
+          shorted.some((s) => s.id === b.id)
+            ? { ...b, flowLpm: 0, pipelineStatus: 'DISPUTED' }
+            : { ...b, flowLpm: 0 }
+        )
+      );
       setPoolState('DISPUTED');
       addLog(
         'AuditLambda (FRAUD ALERT)',
-        `🚨 SHORT-DELIVERY DETECTED by ESP32 flow meter! Metro Heights received ${got.toLocaleString()} L vs ${ordered.toLocaleString()} L ordered (-${deficit.toLocaleString()} L deficit). Auto-withheld ₹${withheld} from vendor payout.`,
+        `🚨 SHORT-DELIVERY DETECTED by ESP32 flow meter! ${first.name} received ${first.deliveredLiters.toLocaleString()} L vs ${first.orderedLiters.toLocaleString()} L ordered (-${deficit.toLocaleString()} L deficit). Auto-withheld ₹${withheld} from vendor payout.`,
         'OUTBOUND'
       );
     } else {
@@ -270,7 +288,7 @@ export default function App() {
         'OUTBOUND'
       );
     }
-  }, [buildings, poolState, telemetrySource, fraudMode, addLog]);
+  }, [buildings, poolState, telemetrySource, fraudMode, shortStop, addLog]);
 
   // ---------- Demo triggers ----------
   const handleTriggerCron = () => {
@@ -439,6 +457,13 @@ export default function App() {
             style={btn(poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode), '#dc2626')}
           >
             3b. Short-Delivery Fraud
+          </button>
+                    <button
+            type="button"
+            onClick={() => { vendorCut.current = true; }}
+            style={btn(poolState === 'DISPUTED', '#dc2626')}
+          >
+            ⚠ Vendor Disconnects Early
           </button>
           <button
             type="button"
