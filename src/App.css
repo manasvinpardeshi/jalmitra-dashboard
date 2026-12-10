@@ -1,0 +1,386 @@
+/* Pipeline & Tanker Map Animations */
+@keyframes pipelineDashFlow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+@keyframes pipelineCutPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.pipeline-flow {
+  stroke-dasharray: 8 4;
+  animation: pipelineDashFlow 1.2s linear infinite;
+}
+
+.pipeline-pulse {
+  animation: pipelineCutPulse 1.3s ease-in-out infinite;
+}
+
+.pipeline-pulse-stroke {
+  animation: pipelineCutPulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pipeline-flow,
+  .pipeline-pulse,
+  .pipeline-pulse-stroke {
+    animation: none;
+  }
+}
+
+/* Native Modal Dialog: Split-Invoice & Audit Export */
+dialog.split-invoice-dialog {
+  border: 1px solid #334155;
+  border-radius: 14px;
+  background: #0f172a;
+  color: #f8fafc;
+  width: min(960px, calc(100vw - 24px));
+  max-width: 960px;
+  max-height: min(88vh, 840px);
+  padding: 20px 22px;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.75);
+  text-align: left;
+  font-family: system-ui, -apple-system, sans-serif;
+  margin: auto;
+}
+
+dialog.split-invoice-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+dialog.split-invoice-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.split-invoice-dialog::backdrop {
+  background-color: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.invoice-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  border-bottom: 1px solid #1e293b;
+  padding-bottom: 12px;
+}
+
+.invoice-kicker {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #38bdf8;
+  margin-bottom: 4px;
+}
+
+.invoice-title {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #f8fafc;
+  letter-spacing: normal;
+}
+
+.invoice-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: #94a3b8;
+}
+
+.invoice-meta strong {
+  color: #e2e8f0;
+}
+
+.invoice-close-btn {
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.invoice-close-btn:hover {
+  background: #334155;
+}
+
+.invoice-alert {
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+}
+
+.invoice-alert-disputed {
+  background: #450a0a;
+  border: 1px solid #ef4444;
+  color: #fecaca;
+}
+
+.invoice-alert-info {
+  background: #172554;
+  border: 1px solid #3b82f6;
+  color: #bfdbfe;
+}
+
+.invoice-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.invoice-kpi-card {
+  background: #111827;
+  border: 1px solid #1f2937;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.invoice-kpi-label {
+  font-size: 0.72rem;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.invoice-kpi-value {
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.invoice-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  background: #0b1120;
+  container-type: inline-size;
+}
+
+.invoice-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.82rem;
+  text-align: left;
+}
+
+.invoice-table-caption {
+  text-align: left;
+  padding: 10px 12px 6px;
+  font-weight: 700;
+  font-size: 0.82rem;
+  color: #cbd5e1;
+}
+
+.invoice-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #111827;
+}
+
+.invoice-table th,
+.invoice-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #1e293b;
+  vertical-align: middle;
+}
+
+.invoice-table thead th {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.invoice-table tbody th {
+  font-weight: 600;
+  color: #f8fafc;
+  background: #0b1120;
+}
+
+.invoice-table tfoot th,
+.invoice-table tfoot td {
+  background: #111827;
+  font-weight: 700;
+  border-top: 2px solid #334155;
+  border-bottom: none;
+  color: #f8fafc;
+}
+
+.invoice-society-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.invoice-society-sub {
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.invoice-lead-pill {
+  background: #422006;
+  color: #facc15;
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.invoice-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+.invoice-footnote {
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.invoice-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.invoice-btn {
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: none;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  color: #ffffff;
+}
+
+.invoice-btn-csv {
+  background: #059669;
+}
+
+.invoice-btn-csv:hover {
+  background: #047857;
+}
+
+.invoice-btn-print {
+  background: #2563eb;
+}
+
+.invoice-btn-print:hover {
+  background: #1d4ed8;
+}
+
+/* Print / Save PDF Receipt Styling */
+@media print {
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    width: 100% !important;
+    border: none !important;
+    min-height: auto !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  dialog.split-invoice-dialog[open] {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+    box-shadow: none !important;
+    padding: 16px !important;
+    margin: 0 !important;
+  }
+
+  dialog.split-invoice-dialog::backdrop {
+    display: none !important;
+  }
+
+  .invoice-header {
+    border-bottom-color: #cbd5e1 !important;
+  }
+
+  .invoice-kicker {
+    color: #0369a1 !important;
+  }
+
+  .invoice-title,
+  .invoice-meta strong,
+  .invoice-kpi-value,
+  .invoice-table tbody th,
+  .invoice-table tfoot th,
+  .invoice-table tfoot td {
+    color: #0f172a !important;
+  }
+
+  .invoice-meta,
+  .invoice-kpi-label,
+  .invoice-society-sub,
+  .invoice-footnote,
+  .invoice-table-caption,
+  .invoice-table thead th {
+    color: #475569 !important;
+  }
+
+  .invoice-kpi-card,
+  .invoice-table-wrapper,
+  .invoice-table thead,
+  .invoice-table tbody th,
+  .invoice-table tfoot th,
+  .invoice-table tfoot td {
+    background: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  .invoice-table th,
+  .invoice-table td {
+    border-bottom-color: #cbd5e1 !important;
+  }
+
+  .invoice-alert-disputed {
+    background: #fef2f2 !important;
+    color: #991b1b !important;
+    border-color: #ef4444 !important;
+  }
+
+  .invoice-alert-info {
+    background: #eff6ff !important;
+    color: #1e40af !important;
+    border-color: #3b82f6 !important;
+  }
+}
